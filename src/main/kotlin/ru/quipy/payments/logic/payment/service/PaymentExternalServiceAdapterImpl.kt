@@ -89,8 +89,6 @@ class PaymentExternalServiceAdapterImpl(
         .description("Total number of successfully processed payments")
         .register(meterRegistry)
 
-
-
     private val parallelWaitCounter: Counter = Counter.builder("payment_parallel_wait_total")
         .tag("account", accountName)
         .tag("service", serviceName)
