@@ -19,14 +19,8 @@ class LeakingBucketRateLimiter(
     private val bucketSize: Int,
 ) : RateLimiter {
     private val rateLimiterScope = CoroutineScope(Executors.newSingleThreadExecutor().asCoroutineDispatcher())
-    private val permitIntervalMillis = window.toMillis() / rate
+    private val permitIntervalMillis = (window.toMillis() / rate).coerceAtLeast(1L)
     private val semaphore = Semaphore(bucketSize)
-
-    init {
-        repeat(bucketSize) {
-            semaphore.acquireUninterruptibly()
-        }
-    }
 
     override fun currentCount(): Long = (bucketSize - semaphore.availablePermits()).toLong()
 
@@ -45,7 +39,9 @@ class LeakingBucketRateLimiter(
     private val releaseJob = rateLimiterScope.launch {
         while (true) {
             delay(permitIntervalMillis.milliseconds)
-            semaphore.release()
+            if (semaphore.availablePermits() < bucketSize) {
+                semaphore.release()
+            }
         }
     }.invokeOnCompletion { th -> if (th != null) logger.error("Rate limiter release job completed", th) }
 

@@ -1,5 +1,6 @@
 package ru.quipy.payments.logic
 
+import jakarta.annotation.PostConstruct
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
@@ -24,15 +25,14 @@ class OrderPayer {
     companion object {
         val logger: Logger = LoggerFactory.getLogger(OrderPayer::class.java)
 
-        private const val IN_FLIGHT_FACTOR = 0.6
         private const val MIN_RETRY_AFTER_MS = 200L
         private const val MAX_RETRY_AFTER_MS = 1000L
         private const val PAYMENT_CORE_EXECUTOR_THREADS = 128
         private const val PAYMENT_MAX_EXECUTOR_THREADS = 256
         private const val PAYMENT_EXECUTOR_KEEP_ALIVE_SECONDS = 60L
 
-        private const val INGRESS_RATE_PER_SEC = 11L
-        private const val INGRESS_BUCKET_SIZE = 33
+        private const val INGRESS_FALLBACK_RATE_PER_SEC = 11L
+        private const val INGRESS_BUCKET_SECONDS = 60
     }
 
     @Autowired
@@ -53,15 +53,24 @@ class OrderPayer {
 
     private val paymentsInFlight = AtomicInteger(0)
 
-    private val incomingPaymentLimiter: RateLimiter = LeakingBucketRateLimiter(
-        rate = INGRESS_RATE_PER_SEC,
-        window = Duration.ofSeconds(1),
-        bucketSize = INGRESS_BUCKET_SIZE,
-    )
+    private lateinit var incomingPaymentLimiter: RateLimiter
+
+    @PostConstruct
+    fun initIngressLimiter() {
+        val throughputPerSec = paymentService.totalThroughputPerMs() * 1000.0
+        val rate = if (throughputPerSec > 0.0) {
+            throughputPerSec.toLong().coerceAtLeast(1L)
+        } else {
+            INGRESS_FALLBACK_RATE_PER_SEC
+        }
+        incomingPaymentLimiter = LeakingBucketRateLimiter(
+            rate = rate,
+            window = Duration.ofSeconds(1),
+            bucketSize = (rate * INGRESS_BUCKET_SECONDS).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+        )
+    }
 
     fun tryReserveSlot(deadline: Long): Boolean {
-        if (!incomingPaymentLimiter.tick()) return false
-
         val remainingMs = deadline - System.currentTimeMillis()
         if (remainingMs <= 0) return false
         val throughputPerMs = paymentService.totalThroughputPerMs()
@@ -69,17 +78,22 @@ class OrderPayer {
         val averageProcessingMillis = paymentService.averageProcessingTimeMs()
         if (averageProcessingMillis <= 0) return false
 
-        val providerCapacity = (throughputPerMs * remainingMs).toLong()
-        val workerCapacity = PAYMENT_CORE_EXECUTOR_THREADS * remainingMs / averageProcessingMillis
-
-        val capacity = (minOf(providerCapacity, workerCapacity) * IN_FLIGHT_FACTOR).toLong()
+        val capacity = queueCapacity(throughputPerMs, averageProcessingMillis, remainingMs)
         if (capacity <= 0) return false
 
-        while (true) {
-            val current = paymentsInFlight.get()
-            if (current >= capacity) return false
-            if (paymentsInFlight.compareAndSet(current, current + 1)) return true
+        synchronized(paymentsInFlight) {
+            if (paymentsInFlight.get() >= capacity) return false
+            if (!incomingPaymentLimiter.tick()) return false
+            paymentsInFlight.incrementAndGet()
+            return true
         }
+    }
+
+    private fun queueCapacity(throughputPerMs: Double, averageProcessingMillis: Long, remainingMs: Long): Long {
+        val waitBudgetMs = (remainingMs - averageProcessingMillis).coerceAtLeast(0L)
+        val providerCapacity = (throughputPerMs * waitBudgetMs).toLong()
+        val workerCapacity = PAYMENT_CORE_EXECUTOR_THREADS * waitBudgetMs / averageProcessingMillis
+        return minOf(providerCapacity, workerCapacity)
     }
 
     fun retryAfterMs(deadline: Long): Long {
@@ -90,10 +104,7 @@ class OrderPayer {
         val averageProcessingMillis = paymentService.averageProcessingTimeMs()
         if (averageProcessingMillis <= 0) return MIN_RETRY_AFTER_MS
 
-        val providerCapacity = (throughputPerMs * remainingMs).toLong()
-        val workerCapacity = PAYMENT_CORE_EXECUTOR_THREADS * remainingMs / averageProcessingMillis
-
-        val capacity = (minOf(providerCapacity, workerCapacity) * IN_FLIGHT_FACTOR).toLong()
+        val capacity = queueCapacity(throughputPerMs, averageProcessingMillis, remainingMs)
         val excess = (paymentsInFlight.get() - capacity).coerceAtLeast(1L)
         val waitMs = (excess / throughputPerMs).toLong()
 
