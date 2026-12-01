@@ -20,7 +20,7 @@ import ru.quipy.payments.api.PaymentAggregate
 import ru.quipy.payments.logic.PaymentAggregateState
 import ru.quipy.payments.logic.entities.ExternalSysResponse
 import ru.quipy.payments.logic.payment.entities.PaymentAccountProperties
-import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.net.HttpURLConnection.HTTP_CLIENT_TIMEOUT
 import java.time.Duration
 import java.util.*
@@ -40,9 +40,10 @@ class PaymentExternalServiceAdapterImpl(
 
         fun now() = System.currentTimeMillis()
 
-        private const val RATE_LIMIT_BACKOFF_MS = 200L
+        private const val RATE_LIMIT_BACKOFF_BASE_MS = 200L
+        private const val RATE_LIMIT_BACKOFF_MAX_MS = 2000L
         private const val RETRY_BACKOFF_MS = 50L
-        private const val MAX_TEMPORARY_ERROR_RETRIES = 3
+        private const val MAX_TEMPORARY_ERROR_RETRIES = 1
         private const val PROVIDER_TIMEOUT_FACTOR = 2L
     }
 
@@ -65,7 +66,6 @@ class PaymentExternalServiceAdapterImpl(
         .connectTimeout(Duration.ofSeconds(5))
         .readTimeout(maxCallMillis, TimeUnit.MILLISECONDS)
         .writeTimeout(Duration.ofSeconds(10))
-        .retryOnConnectionFailure(false)
         .connectionPool(ConnectionPool(50, 5, TimeUnit.MINUTES))
         .build()
 
@@ -88,6 +88,8 @@ class PaymentExternalServiceAdapterImpl(
         .tag("service", serviceName)
         .description("Total number of successfully processed payments")
         .register(meterRegistry)
+
+
 
     private val parallelWaitCounter: Counter = Counter.builder("payment_parallel_wait_total")
         .tag("account", accountName)
@@ -157,7 +159,7 @@ class PaymentExternalServiceAdapterImpl(
     override fun price() = properties.price
 
     override fun performPaymentAsync(paymentId: UUID,amount: Int,paymentStartedAt: Long,deadline: Long,attemptNumber: Int): Boolean {
-        if (attemptNumber == 0) incomingPaymentsCounter.increment()
+        incomingPaymentsCounter.increment()
 
         logger.warn("[$accountName] Submitting payment request for payment $paymentId (attempt=${attemptNumber + 1})")
 
@@ -170,7 +172,7 @@ class PaymentExternalServiceAdapterImpl(
         logger.info("[$accountName] Submit: $paymentId , txId: $transactionId")
 
         var lastFailureReason: String? = null
-        var retryAfterTimeout = false
+        var rateLimitAttempts = 0
         val paymentUrl = "http://$paymentProviderHostPort/external/process".toHttpUrl().newBuilder()
             .addQueryParameter("serviceName", serviceName)
             .addQueryParameter("token", token)
@@ -193,6 +195,7 @@ class PaymentExternalServiceAdapterImpl(
             }
 
             val permitWaitTimeout = Duration.ofMillis(remaining)
+            val providerTimeoutMillis = minOf(maxCallMillis, remaining)
             parallelWaitCounter.increment()
             if (!parallelWindow.tryAcquire(permitWaitTimeout)) {
                 logger.warn("[$accountName] Parallel limit wait timeout for payment $paymentId, will retry")
@@ -212,17 +215,10 @@ class PaymentExternalServiceAdapterImpl(
                     continue
                 }
 
-                val timeoutMillis = minOf(maxCallMillis, deadline - now())
-                if (timeoutMillis <= 0) continue
-                if (retryAfterTimeout) {
-                    timeoutRetryCounter.increment()
-                    retryAfterTimeout = false
-                }
-
-                val (status, rawBody) = callProvider(paymentUrl, timeoutMillis)
+                val (status, rawBody) = callProvider(paymentUrl, providerTimeoutMillis)
                 if (status == HTTP_CLIENT_TIMEOUT) {
                     lastFailureReason = "Provider timeout (HTTP 408)"
-                    retryAfterTimeout = true
+                    timeoutRetryCounter.increment()
                     logger.warn("[$accountName] Provider timed out for txId: $transactionId, payment: $paymentId")
                     continue
                 }
@@ -246,14 +242,21 @@ class PaymentExternalServiceAdapterImpl(
 
                 val failureReason = providerResponse.message
                 lastFailureReason = failureReason
-                if (failureReason?.contains("Rate limit", ignoreCase = true) == true) {
-                    logger.warn("[$accountName] Rate limit for payment $paymentId: $failureReason")
-                    Thread.sleep(RATE_LIMIT_BACKOFF_MS)
+                val rateLimited = failureReason?.contains("Rate limit", ignoreCase = true) == true
+                val parallelLimited = failureReason?.contains("Parallel requests limit", ignoreCase = true) == true
+                if (rateLimited || parallelLimited) {
+                    logger.warn("[$accountName] Provider limit for payment $paymentId: $failureReason")
+                    val backoffMs = minOf(
+                        RATE_LIMIT_BACKOFF_BASE_MS * (1L shl rateLimitAttempts.coerceAtMost(3)),
+                        RATE_LIMIT_BACKOFF_MAX_MS,
+                    )
+                    rateLimitAttempts++
+                    Thread.sleep(backoffMs)
                     continue
                 }
 
                 if (failureReason?.contains("Temporary error", ignoreCase = true) == true &&
-                    attemptNumber < MAX_TEMPORARY_ERROR_RETRIES && now() < deadline
+                    attemptNumber < MAX_TEMPORARY_ERROR_RETRIES
                 ) {
                     temporaryErrorRetryCounter.increment()
                     logger.warn("[$accountName] Temporary error for payment $paymentId: $failureReason. Requesting retry.")
@@ -265,9 +268,9 @@ class PaymentExternalServiceAdapterImpl(
                     it.logProcessing(false, now(), transactionId, reason = failureReason)
                 }
                 return true
-            } catch (e: InterruptedIOException) {
+            } catch (e: SocketTimeoutException) {
                 lastFailureReason = "Request timeout"
-                retryAfterTimeout = true
+                timeoutRetryCounter.increment()
                 logger.warn("[$accountName] Request timed out for txId: $transactionId, payment: $paymentId")
             } catch (e: Exception) {
                 lastFailureReason = e.message ?: "Request error"
@@ -283,7 +286,6 @@ class PaymentExternalServiceAdapterImpl(
             .addQueryParameter("timeout", Duration.ofMillis(timeoutMillis).toString())
             .build()
         val call = httpClient.newCall(Request.Builder().url(url).post(emptyBody).build())
-        call.timeout().timeout(timeoutMillis, TimeUnit.MILLISECONDS)
 
         outgoingRequestsCounter.increment()
         val sample = Timer.start(meterRegistry)
