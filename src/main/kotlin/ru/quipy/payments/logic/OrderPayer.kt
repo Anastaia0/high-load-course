@@ -14,7 +14,7 @@ import ru.quipy.payments.api.PaymentAggregate
 import ru.quipy.payments.logic.payment.service.PaymentService
 import java.time.Duration
 import java.util.*
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -27,8 +27,8 @@ class OrderPayer {
 
         private const val MIN_RETRY_AFTER_MS = 200L
         private const val MAX_RETRY_AFTER_MS = 1000L
-        private const val PAYMENT_CORE_EXECUTOR_THREADS = 128
-        private const val PAYMENT_MAX_EXECUTOR_THREADS = 256
+        private const val PAYMENT_CORE_EXECUTOR_THREADS = 256
+        private const val PAYMENT_MAX_EXECUTOR_THREADS = 2048
         private const val PAYMENT_EXECUTOR_KEEP_ALIVE_SECONDS = 60L
 
         private const val INGRESS_FALLBACK_RATE_PER_SEC = 11L
@@ -41,13 +41,13 @@ class OrderPayer {
     @Autowired
     private lateinit var paymentService: PaymentService
 
-    private val paymentExecutor = ThreadPoolExecutor(
+    private val paymentDispatchExecutor = ThreadPoolExecutor(
         PAYMENT_CORE_EXECUTOR_THREADS,
         PAYMENT_MAX_EXECUTOR_THREADS,
         PAYMENT_EXECUTOR_KEEP_ALIVE_SECONDS,
-        TimeUnit.MILLISECONDS,
-        LinkedBlockingQueue(8_000),
-        NamedThreadFactory("payment-submission-executor"),
+        TimeUnit.SECONDS,
+        SynchronousQueue(),
+        NamedThreadFactory("payment-dispatch"),
         CallerBlockingRejectedExecutionHandler()
     )
 
@@ -91,9 +91,7 @@ class OrderPayer {
 
     private fun queueCapacity(throughputPerMs: Double, averageProcessingMillis: Long, remainingMs: Long): Long {
         val waitBudgetMs = (remainingMs - averageProcessingMillis).coerceAtLeast(0L)
-        val providerCapacity = (throughputPerMs * waitBudgetMs).toLong()
-        val workerCapacity = PAYMENT_CORE_EXECUTOR_THREADS * waitBudgetMs / averageProcessingMillis
-        return minOf(providerCapacity, workerCapacity)
+        return (throughputPerMs * waitBudgetMs).toLong()
     }
 
     fun retryAfterMs(deadline: Long): Long {
@@ -115,7 +113,7 @@ class OrderPayer {
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long {
         val createdAt = System.currentTimeMillis()
         try {
-            paymentExecutor.submit {
+            paymentDispatchExecutor.submit {
                 runPaymentAttempt(paymentId, orderId, amount, createdAt, deadline)
             }
         } catch (e: Exception) {
@@ -134,13 +132,10 @@ class OrderPayer {
         attemptNumber: Int = 0,
         accountsToRetry: Set<String>? = null,
     ) {
-        var retryQueued = false
+        var awaitingResult = false
         try {
             if (attemptNumber == 0) {
-                val paymentCreated = paymentESService.create {
-                    it.create(paymentId, orderId, amount)
-                }
-                logger.trace("Payment {} for order {} created.", paymentCreated.paymentId, orderId)
+                paymentESService.create { it.create(paymentId, orderId, amount) }
             }
 
             if (System.currentTimeMillis() >= deadline) {
@@ -150,26 +145,41 @@ class OrderPayer {
                 return
             }
 
-            val retryAccounts = paymentService.submitPaymentRequest(
+            paymentService.submitPaymentsAsync(
                 paymentId, amount, createdAt, deadline, attemptNumber, accountsToRetry,
-            )
-            if (retryAccounts.isNotEmpty()) {
-                paymentExecutor.submit {
-                    runPaymentAttempt(paymentId, orderId, amount, createdAt, deadline, attemptNumber + 1, retryAccounts)
+            ).whenComplete { retryAccounts, failure ->
+                var retryQueued = false
+                try {
+                    if (failure != null) {
+                        recordPaymentFailure(paymentId, attemptNumber, failure)
+                    } else if (retryAccounts.isNotEmpty()) {
+                        paymentDispatchExecutor.submit {
+                            runPaymentAttempt(paymentId, orderId, amount, createdAt, deadline, attemptNumber + 1, retryAccounts)
+                        }
+                        retryQueued = true
+                    }
+                } catch (e: Exception) {
+                    recordPaymentFailure(paymentId, attemptNumber, e)
+                } finally {
+                    if (!retryQueued) paymentsInFlight.decrementAndGet()
                 }
-                retryQueued = true
             }
+            awaitingResult = true
         } catch (e: Exception) {
-            logger.error("Payment {} attempt {} failed", paymentId, attemptNumber + 1, e)
-            runCatching {
-                paymentESService.update(paymentId) {
-                    it.logProcessing(false, System.currentTimeMillis(), reason = e.message ?: "Payment attempt failed")
-                }
-            }.onFailure {
-                logger.error("Failed to record payment failure for {}", paymentId, it)
-            }
+            recordPaymentFailure(paymentId, attemptNumber, e)
         } finally {
-            if (!retryQueued) paymentsInFlight.decrementAndGet()
+            if (!awaitingResult) paymentsInFlight.decrementAndGet()
+        }
+    }
+
+    private fun recordPaymentFailure(paymentId: UUID, attemptNumber: Int, failure: Throwable) {
+        logger.error("Payment {} attempt {} failed", paymentId, attemptNumber + 1, failure)
+        runCatching {
+            paymentESService.update(paymentId) {
+                it.logProcessing(false, System.currentTimeMillis(), reason = failure.message ?: "Payment attempt failed")
+            }
+        }.onFailure {
+            logger.error("Failed to record payment failure for {}", paymentId, it)
         }
     }
 }
