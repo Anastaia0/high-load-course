@@ -3,6 +3,7 @@ package ru.quipy.payments.logic.payment.service
 import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Service
 import java.util.*
+import java.util.concurrent.CompletableFuture
 
 @Service
 class PaymentServiceImpl(
@@ -12,16 +13,21 @@ class PaymentServiceImpl(
         val logger = LoggerFactory.getLogger(PaymentServiceImpl::class.java)
     }
 
-    override fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long, attemptNumber: Int, accountsToRetry: Set<String>?): Set<String> {
-        val retryAccounts = mutableSetOf<String>()
-        for (account in paymentAccounts) {
-            val accountName = account.name()
-            if (accountsToRetry != null && accountName !in accountsToRetry) continue
-
-            val completed = account.performPaymentAsync(paymentId, amount, paymentStartedAt, deadline, attemptNumber)
-            if (!completed) retryAccounts.add(accountName)
+    override fun submitPaymentsAsync(
+        paymentId: UUID,
+        amount: Int,
+        paymentStartedAt: Long,
+        deadline: Long,
+        attemptNumber: Int,
+        accountsToRetry: Set<String>?,
+    ): CompletableFuture<Set<String>> {
+        val accounts = paymentAccounts.filter { accountsToRetry == null || it.name() in accountsToRetry }
+        return accounts.fold(CompletableFuture.completedFuture(emptySet<String>())) { previous, account ->
+            previous.thenCompose { retryAccounts ->
+                account.requestPaymentAsync(paymentId, amount, paymentStartedAt, deadline, attemptNumber)
+                    .thenApply { completed -> if (completed) retryAccounts else retryAccounts + account.name() }
+            }
         }
-        return retryAccounts
     }
 
     override fun totalThroughputPerMs(): Double {

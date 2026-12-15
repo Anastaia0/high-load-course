@@ -1,6 +1,7 @@
 package ru.quipy.payments.logic.payment.service
 
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 
 /**
  * Adapter for external payment system. Represents the account in the external system.
@@ -8,7 +9,13 @@ import java.util.UUID
  * !!! You can extend the interface with additional methods if needed. !!!
  */
 interface PaymentExternalServiceAdapter {
-    fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long, attemptNumber: Int): Boolean
+    fun requestPaymentAsync(
+        paymentId: UUID,
+        amount: Int,
+        paymentStartedAt: Long,
+        deadline: Long,
+        attemptNumber: Int,
+    ): CompletableFuture<Boolean>
     fun name(): String
     fun price(): Int
     fun isEnabled(): Boolean
